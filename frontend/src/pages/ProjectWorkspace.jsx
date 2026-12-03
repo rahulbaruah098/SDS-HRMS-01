@@ -44,7 +44,31 @@ export default function ProjectWorkspace(props) {
   const [reportType, setReportType] = useState('employee');
   const [exporting, setExporting] = useState(false);
   const seq = useRef(0);
-  const isOwn = employee === options?.current_employee?.id;
+  // Monthly planning is an active operational workflow.
+  // Keep historical employee visibility for other views.
+  const activeMonthlyEmployees = (
+    options?.employees || []
+  ).filter(person => person.is_active === true);
+
+  const workspaceEmployees = tab === 'monthly'
+    ? activeMonthlyEmployees
+    : (options?.employees || []);
+
+  const selectedEmployee = tab === 'monthly'
+    ? (
+        activeMonthlyEmployees.some(p => p.id === employee)
+          ? employee
+          : (
+              activeMonthlyEmployees.find(
+                p => p.id === options?.current_employee?.id
+              )?.id ||
+              activeMonthlyEmployees[0]?.id ||
+              ''
+            )
+      )
+    : employee;
+
+  const isOwn = selectedEmployee === options?.current_employee?.id;
   const refresh = async () => { setRevision(v => v + 1); };
   const showNotice = (message, failed = false) => setNotice({ message, failed });
   useEffect(() => {
@@ -59,10 +83,17 @@ export default function ProjectWorkspace(props) {
   }, [revision]);
 
   useEffect(() => {
-    if (!options || !employee) { setLoading(false); return; }
+    if (!options || !selectedEmployee) {
+      setData({});
+      setLoading(false);
+      return;
+    }
     const requestId = ++seq.current;
     setLoading(true); setError(''); setData({});
-    const args = { month: period, employee_id: employee };
+    const args = {
+      month: period,
+      employee_id: selectedEmployee
+    };
     let work;
     if (tab === 'monthly') work = Promise.all([planning('/targets', args), planning('/monthly', args)]).then(([t, p]) => ({ targets: t.items, plan: p.item }));
     else if (tab === 'weekly' || tab === 'daily') {
@@ -78,7 +109,7 @@ export default function ProjectWorkspace(props) {
     else work = Promise.resolve({});
     work.then(result => { if (seq.current === requestId) setData(result); }).catch(e => { if (seq.current === requestId) setError(e.message); }).finally(() => { if (seq.current === requestId) setLoading(false); });
     return () => { seq.current++; };
-  }, [tab, period, day, employee, options, revision, filters, isOwn]);
+  }, [tab, period, day, employee, selectedEmployee, options, revision, filters, isOwn]);
 
   async function download() {
     setExporting(true);
@@ -95,7 +126,27 @@ export default function ProjectWorkspace(props) {
     {!!options?.delegated_teams?.length && <div className="pw-notice" role="status">{options.delegated_teams.map(t => <p key={t.team_id}><strong>{t.status === 'acting' ? 'Acting Team Leader' : 'Replacement Team Leader'}</strong> · {t.previous_leader.name}'s team · {t.members.length} mapped members</p>)}</div>}
     {initialLoading ? <div className="pw-skeleton" aria-label="Loading projects"><i /><i /><i /></div> : options && <>
       {['monthly', 'weekly', 'daily'].includes(tab) && <div className="pw-toolbar"><Field label={tab === 'monthly' ? 'Planning month' : tab === 'weekly' ? 'Week containing' : 'Work date'}>{tab === 'monthly' ? <input type="month" value={period} onChange={e => e.target.value && setPeriod(e.target.value)} /> : <input type="date" value={day} onChange={e => e.target.value && setDay(e.target.value)} />}</Field>
-        <Field label="Employee"><select value={employee} onChange={e => setEmployee(e.target.value)}>{options.employees.map(p => <option key={p.id} value={p.id}>{p.name}{p.id === options.current_employee?.id ? ' · You' : ''}</option>)}</select></Field>
+        <Field label="Employee">
+          <select
+            value={selectedEmployee}
+            onChange={e => setEmployee(e.target.value)}
+            disabled={!workspaceEmployees.length}
+          >
+            {!workspaceEmployees.length && (
+              <option value="">
+                {tab === 'monthly'
+                  ? 'No active employees available'
+                  : 'No employees available'}
+              </option>
+            )}
+            {workspaceEmployees.map(p => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+                {p.id === options.current_employee?.id ? ' · You' : ''}
+              </option>
+            ))}
+          </select>
+        </Field>
         <span className="pw-spacer" />{tab === 'monthly' && options.can_manage && <button className="pw-button pw-primary" onClick={() => setModal({ type: 'target' })}><Plus size={16} /> Assign monthly work</button>}{tab === 'daily' && isOwn && <button className="pw-button" onClick={() => setModal({ type: 'unplanned' })}><Plus size={16} /> Request unplanned work</button>}
       </div>}
       {['performance', 'reports'].includes(tab) && <section className="pw-filters"><div className="pw-panel-head"><div><h2>{tab === 'performance' ? 'Performance & delivery' : 'Excel reports'}</h2><p>{options.organisation_access ? 'Organisation-wide visibility within your company.' : 'Individual details are limited to your reporting scope.'}</p></div><Field label="Quick period"><select value="" onChange={e => { if (!e.target.value) return; const now = localDate(); setFilters(f => ({ ...f, date_from: e.target.value === 'year' ? `${now.slice(0, 4)}-01-01` : `${now.slice(0, 7)}-01`, date_to: now })); }}><option value="">Custom dates</option><option value="month">This month</option><option value="year">This year</option></select></Field></div>
@@ -107,6 +158,11 @@ export default function ProjectWorkspace(props) {
           <Field label="Employee"><select value={filters.employee_id} onChange={e => updateFilter('employee_id', e.target.value)}><option value="">All authorised employees</option>{options.employees.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></Field>
           <Field label="Activity status"><select value={filters.status} onChange={e => updateFilter('status', e.target.value)}><option value="">All statuses</option>{['completed', 'pending', 'not_completed', 'unreported'].map(s => <option value={s} key={s}>{human(s)}</option>)}</select></Field>
         </div></section>}
+      {tab === 'monthly' && !workspaceEmployees.length && (
+        <Empty title="No active employees available">
+          Monthly planning is available for active employees only.
+        </Empty>
+      )}
       {loading && tab !== 'overview' && tab !== 'deliverables' ? <div className="pw-skeleton" aria-label="Loading workspace"><i /><i /><i /></div> : <>
         {tab === 'overview' && <div className="pw-legacy"><Projects {...props} key={revision} onCreateProject={() => setModal({ type: 'project' })} /></div>}
         {tab === 'deliverables' && <section className="pw-panel"><div className="pw-panel-head"><div><h2>Deliverables & timelines</h2><p>Contractual milestones stay linked to every month's work.</p></div><Field label="Project"><select value={projectFilter} onChange={e => setProjectFilter(e.target.value)}><option value="">All scoped projects</option>{projects.map(p => <option key={p._id} value={p._id}>{p.name}</option>)}</select></Field></div>

@@ -346,6 +346,18 @@ def prepare_target(db, data, *, identifier=None, project=None, employee=None):
     project = project if project is not None else get_project(db, data.get("project_id"), manage=True)
     require(project.get("planning_schema") == 1, "Complete this project's dates, function and deliverables first")
     employee = employee if employee is not None else authorize_employee(db, data.get("employee_id"))
+
+    require(
+        employee.get("tenant_id") == tenant(),
+        "Employee details are outside your company scope",
+        403
+    )
+
+    require(
+        responsibility.employee_is_active(employee),
+        "Only active employees can receive new monthly targets"
+    )
+
     require(str(employee["_id"]) in project_api().project_member_ids(project), "Employee must be assigned to the project")
     require(project.get("status") == "active", "Monthly targets require an active project")
     period = month(data.get("month"))
