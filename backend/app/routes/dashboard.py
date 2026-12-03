@@ -1342,9 +1342,12 @@ def build_employee_team_hierarchy_tree(db, tenant_id, employee, roles, team_memb
 
     reporting_officer_payload = (
         employee_member_payload(reporting_officer, "reporting_officer")
-        if reporting_officer
-        else employee_member_payload(employee, "reporting_officer")
-        if is_reporting_officer_capability(employee, roles)
+        if (
+            reporting_officer
+            and not responsibility.same_employee(
+                reporting_officer, employee
+            )
+        )
         else {}
     )
 

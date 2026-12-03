@@ -291,9 +291,16 @@ def team_members(db, tenant, source_id):
         no_separate_tl = (
             not tl
             and ro in refs
-            and capability(source, 'ro')
+            and (
+                capability(source, 'ro')
+                or capability(source, 'tl')
+            )
             and not capability(person, 'tl')
             and not capability(person, 'ro')
+            and same_employee(
+                source,
+                resolve(db, tenant, ro)
+            )
         )
 
         if explicitly_mapped or no_separate_tl:
@@ -313,6 +320,15 @@ def scoped_people(db, tenant, actor, include_self=True):
     result = []
 
     for person in hierarchy_people(db, tenant):
+
+        # Reporting scope is for active operational employees.
+        # Historical records remain available through their
+        # existing historical access mechanisms.
+        if (
+            person.get('tenant_id') != tenant
+            or not employee_is_active(person)
+        ):
+            continue
 
         if same_employee(actor, person):
             if include_self:
@@ -380,7 +396,23 @@ def can_manage_team(db, tenant, actor, source_id):
         db, tenant, source_id
     )
 
-    return same_employee(actor, officer)
+    if same_employee(actor, officer):
+        return True
+
+    # Combined TL + RO capabilities do not remove
+    # the leader from their own superior's reporting scope.
+    leader, _, _ = effective(
+        db, tenant, source_id
+    )
+
+    if not leader:
+        return False
+
+    personal_officer = personal_reporting_officer(
+        db, tenant, leader
+    )
+
+    return same_employee(actor, personal_officer)
 
 
 def pending_scope(db, tenant, actor, field='team_leader_id'):
@@ -823,12 +855,78 @@ def hierarchy_for_employee(db, tenant, employee):
         ):
             result['team_leader_status'] = 'acting'
 
+        # Authority over a team must not become the
+        # leader's own personal reporting relationship.
+        if (
+            capability(person, 'tl')
+            or capability(person, 'ro')
+        ):
+            personal_officer = personal_reporting_officer(
+                db, tenant, person
+            )
+
+            result['reporting_officer'] = personal_officer
+
+            result['reporting_officer_status'] = (
+                'active'
+                if personal_officer
+                else 'reassignment_required'
+            )
+
+        else:
+            # A valid explicit reporting relationship must
+            # not be replaced by the Team Leader's personal
+            # Reporting Officer.
+            #
+            # This does not grant the TL global RO capability.
+            # Authority is limited to the mapped employee.
+            explicit_officer = resolve(
+                db,
+                tenant,
+                person.get('reporting_officer_id')
+            )
+
+            if (
+                independent_manager(person, explicit_officer)
+                and (
+                    capability(explicit_officer, 'ro')
+                    or (
+                        capability(explicit_officer, 'tl')
+                        and same_employee(
+                            explicit_officer,
+                            result['team_leader']
+                        )
+                    )
+                )
+            ):
+                result['reporting_officer'] = explicit_officer
+                result['reporting_officer_status'] = 'active'
+
+            elif same_employee(
+                person,
+                result['reporting_officer']
+            ):
+                result['reporting_officer'] = None
+                result['reporting_officer_status'] = 'reassignment_required'
+
         return result
 
     raw_ro = person.get('reporting_officer_id')
     officer = resolve(db, tenant, raw_ro)
 
-    if capability(officer, 'ro'):
+    if (
+        independent_manager(person, officer)
+        and (
+            capability(officer, 'ro')
+            or (
+                capability(officer, 'tl')
+                and not capability(person, 'tl')
+                and not capability(person, 'ro')
+            )
+        )
+    ):
+        # Explicit direct reporting authority for this
+        # employee only. No employee role is changed.
         result.update({
             'source': officer,
             'reporting_officer': officer,
@@ -841,10 +939,9 @@ def hierarchy_for_employee(db, tenant, employee):
 
         return result
 
-    if capability(person, 'ro') and not raw_ro:
-        result['reporting_officer'] = person
-        result['reporting_officer_status'] = 'active'
-
+    # Holding RO capability does not mean that the
+    # employee reports to themselves.
+    # An absent superior remains unresolved.
     return result
 
 

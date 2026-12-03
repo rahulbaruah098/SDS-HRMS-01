@@ -48,14 +48,31 @@ def options():
         leader = next((e for e in leaders if str(e["_id"]) == leader_id), None)
         p.require(leader, "Team Leader is outside your scope", 403)
         department = p.text(leader.get("department"), "Team Leader department", True)
-        eligible = p.eligible_members(db, leader, department)
+        eligible = [
+            employee
+            for employee in p.eligible_members(db, leader, department)
+            if (
+                employee.get('tenant_id') == p.tenant()
+                and responsibility.employee_is_active(employee)
+            )
+        ]
     public = lambda e: {"id": str(e["_id"]), "name": p.project_api().employee_display_name(e), "department": e.get("department", ""), "employee_code": p.project_api().employee_code(e), "is_active": responsibility.employee_is_active(e)}
     leader_options = []
     for e in leaders:
         effective, state, _ = responsibility.effective(db, p.tenant(), e['_id'])
         item = public(e)
-        item.update({'succession_status': state, 'effective_leader': public(effective),
-                     'reporting_officer_id': str(e.get('reporting_officer_id') or '')})
+        officer, officer_state = responsibility.effective_reporting_officer(
+            db, p.tenant(), e['_id']
+        )
+
+        item.update({
+            'succession_status': state,
+            'effective_leader': public(effective),
+            'reporting_officer_id': (
+                str(officer['_id']) if officer else ''
+            ),
+            'reporting_officer_status': officer_state,
+        })
         if state != 'active':
             item['name'] = f"{item['name']}'s team — {p.project_api().employee_display_name(effective)} ({state.replace('_', ' ')})"
         leader_options.append(item)

@@ -822,9 +822,40 @@ def resolve_assignable_member_list(
     relation="assigned_member",
     current_employee=None,
     self_employee_id="",
+    selected_team=None,
 ):
     resolved_ids = []
     members = []
+
+    selected_team_ids = None
+
+    if selected_team is not None:
+
+        if (
+            selected_team.get('tenant_id') != tenant_id
+            or not responsibility.can_manage_team(
+                db,
+                tenant_id,
+                current_employee,
+                selected_team['_id']
+            )
+        ):
+            raise ValueError(
+                "The selected project team is outside your authorized scope"
+            )
+
+        selected_team_ids = {
+            str(person['_id'])
+            for person in planning.eligible_members(
+                db,
+                selected_team,
+                selected_team.get('department', '')
+            )
+            if (
+                person.get('tenant_id') == tenant_id
+                and responsibility.employee_is_active(person)
+            )
+        }
 
     for employee_id in normalize_employee_id_list(
         employee_ids,
@@ -835,11 +866,32 @@ def resolve_assignable_member_list(
         if not employee:
             raise ValueError("One or more selected employees were not found")
 
-        if not employee_is_assignable_by_current_user(
+        if selected_team_ids is not None:
+
+            # For new project creation, permission is
+            # derived from the authorized selected team.
+            if employee.get('tenant_id') != tenant_id:
+                raise ValueError(
+                    "Selected employee belongs to another company"
+                )
+
+            if not responsibility.employee_is_active(employee):
+                raise ValueError(
+                    f"{employee_display_name(employee)} is not an active employee and cannot be assigned to a new project"
+                )
+
+            if str(employee['_id']) not in selected_team_ids:
+                raise ValueError(
+                    f"{employee_display_name(employee)} does not belong to the selected project team"
+                )
+
+        elif not employee_is_assignable_by_current_user(
             db,
             employee,
             current_employee,
         ):
+            # Preserve the existing authorization path for
+            # callers outside new project creation.
             raise ValueError(
                 f"{employee_display_name(employee)} is outside your mapped team and cannot be assigned to this project"
             )
@@ -2127,6 +2179,7 @@ def create_project():
             "assigned_member",
             current_employee=creator_employee,
             self_employee_id=str(creator_employee["_id"]),
+            selected_team=team_leader,
         )
 
         if requested_primary_id:
@@ -2160,6 +2213,7 @@ def create_project():
             "collaborator",
             current_employee=creator_employee,
             self_employee_id=str(creator_employee["_id"]),
+            selected_team=team_leader,
         )
     except ValueError as exc:
         return jsonify({"message": str(exc)}), 400

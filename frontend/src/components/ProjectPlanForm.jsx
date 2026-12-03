@@ -65,11 +65,49 @@ export default function ProjectPlanForm({ options, project, onClose, onSaved }) 
       reporting_officer_id: options.team_leaders.find(p => p.id === value)?.reporting_officer_id || ''
     } : {}),
   }));
-  const deliverable = (id, key, value) => setForm(f => ({ ...f, deliverables: f.deliverables.map(d => d.id === id ? { ...d, [key]: value } : d) }));
+  const deliverable = (id, key, value) => setForm(f => ({
+    ...f,
+    deliverables: f.deliverables.map(d => {
+      if (d.id === id) {
+        return { ...d, [key]: value };
+      }
+
+      // Populate empty contract deadlines from the first
+      // deliverable without overwriting existing dates.
+      if (
+        key === 'due_date' &&
+        f.deliverables[0]?.id === id &&
+        !d.due_date
+      ) {
+        return { ...d, due_date: value };
+      }
+
+      return d;
+    }),
+  }));
   async function save(e) {
     e.preventDefault(); setBusy(true); setError('');
     try {
-      await projectSave({ ...form, assigned_employee_ids: [...new Set([form.primary_assignee_id, ...form.assigned_employee_ids])], planning_version: form.planning_version || 0 }, project?._id);
+      const payload = {
+        ...form,
+        assigned_employee_ids: [
+          ...new Set([
+            form.primary_assignee_id,
+            ...form.assigned_employee_ids,
+          ].filter(Boolean))
+        ],
+        planning_version: form.planning_version || 0,
+      };
+
+      // The selected team's effective Reporting Officer
+      // is resolved by the backend. A raw employee-master
+      // RO reference may differ from current team authority.
+      if (!project?._id) {
+        delete payload.reporting_officer_id;
+        delete payload.reporting_officer_name;
+      }
+
+      await projectSave(payload, project?._id);
       await onSaved(); onClose();
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   }
@@ -102,7 +140,19 @@ export default function ProjectPlanForm({ options, project, onClose, onSaved }) 
           <div className="pw-deliverable-time"><span className="pw-eyebrow">TIMELINE</span><Field label="Contract due date"><input required type="date" min={form.start_date} max={form.due_date} value={d.due_date} onChange={e => deliverable(d.id, 'due_date', e.target.value)} /></Field><Field label="Deliverable status"><select value={d.status} onChange={e => deliverable(d.id, 'status', e.target.value)}>{options.master.deliverable_statuses.map(s => <option key={s}>{s}</option>)}</select></Field></div>
           <button type="button" className="pw-icon" aria-label={`Remove deliverable ${i + 1}`} disabled={form.deliverables.length === 1} onClick={() => change('deliverables', form.deliverables.filter(v => v.id !== d.id))}><Trash2 size={16} /></button>
         </div>)}
-        <button type="button" className="pw-button pw-soft" onClick={() => change('deliverables', [...(form.deliverables || []), { id: uid(), title: '', due_date: '', status: 'Not Started', notes: '' }])}><Plus size={16} /> Add deliverable</button>
+        <button type="button" className="pw-button pw-soft" onClick={() => change('deliverables', [
+          ...(form.deliverables || []),
+          {
+            id: uid(),
+            title: '',
+            due_date:
+              form.deliverables?.[form.deliverables.length - 1]?.due_date ||
+              form.deliverables?.[0]?.due_date ||
+              '',
+            status: 'Not Started',
+            notes: ''
+          }
+        ])}><Plus size={16} /> Add deliverable</button>
       </div>
       <footer><button type="button" className="pw-button" onClick={onClose} disabled={busy}>Cancel</button><button className="pw-button pw-primary" disabled={busy || memberLoading}>{busy ? 'Saving project…' : project ? 'Save changes' : 'Create project'}</button></footer>
     </form>

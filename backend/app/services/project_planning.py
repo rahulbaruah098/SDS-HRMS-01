@@ -188,8 +188,20 @@ def eligible_members(db, leader, department):
     current, _, source = responsibility.effective(db, tenant(), leader['_id'])
     if not current:
         return []
-    people = responsibility.team_members(db, tenant(), source['_id']) + [current]
-    return list({str(e['_id']): e for e in people}.values())
+    people = responsibility.team_members(
+        db, tenant(), source['_id']
+    ) + [current]
+
+    # New project assignments must contain active employees
+    # from the authenticated company only.
+    return list({
+        str(e['_id']): e
+        for e in people
+        if (
+            e.get('tenant_id') == tenant()
+            and responsibility.employee_is_active(e)
+        )
+    }.values())
 
 
 def validate_project(db, data, existing=None):
@@ -216,11 +228,57 @@ def validate_project(db, data, existing=None):
         require(data["department"] == department, "Department must match the selected Team Leader")
     eligible = {str(p["_id"]) for p in eligible_members(db, leader, department)}
     primary = str(combined.get("primary_assignee_id") or combined.get("assigned_to_id") or "")
-    require(primary in eligible, "Primary responsible employee must be mapped to the selected Team Leader")
     assigned = combined.get("assigned_employee_ids", [])
     collaborators = combined.get("collaborator_ids", [])
-    require(isinstance(assigned, list) and isinstance(collaborators, list), "Team members must be lists")
-    require(all(str(v) in eligible for v in assigned + collaborators), "Every team member must be mapped to the selected team")
+
+    require(
+        isinstance(assigned, list)
+        and isinstance(collaborators, list),
+        "Team members must be lists"
+    )
+
+    def validate_selected_member(identifier, label):
+        employee = responsibility.resolve(
+            db, tenant(), identifier
+        )
+
+        require(
+            employee,
+            f"{label}: employee not found in your company"
+        )
+
+        name = project_api().employee_display_name(employee)
+
+        require(
+            responsibility.employee_is_active(employee),
+            f"{label}: {name} is not an active employee"
+        )
+
+        require(
+            str(employee["_id"]) in eligible,
+            f"{label}: {name} is outside the selected team hierarchy"
+        )
+
+    if not existing:
+        validate_selected_member(primary, "Primary responsible employee")
+
+        for identifier in assigned:
+            validate_selected_member(identifier, "Supporting member")
+
+        for identifier in collaborators:
+            validate_selected_member(identifier, "Collaborator")
+    else:
+        # Preserve the existing edit-time eligibility rules.
+        # Historical records are not rewritten by this patch.
+        require(
+            primary in eligible,
+            "Primary responsible employee must be mapped to the selected Team Leader"
+        )
+
+        require(
+            all(str(v) in eligible for v in assigned + collaborators),
+            "Every team member must be mapped to the selected team"
+        )
     raw = combined.get("deliverables", [])
     require(isinstance(raw, list) and 1 <= len(raw) <= 100, "Add between 1 and 100 project deliverables")
     old = {r["id"]: r for r in existing.get("deliverables", [])}
@@ -292,7 +350,27 @@ def prepare_target(db, data, *, identifier=None, project=None, employee=None):
     require(project.get("status") == "active", "Monthly targets require an active project")
     period = month(data.get("month"))
     due = iso(data.get("due_date"), "Target due date")
-    require(due[:7] == period and project["start_date"] <= due <= project["due_date"], "Target deadline must fall in the selected month and project period")
+    # Monthly target window: previous month's 25th through
+    # the selected month's 5th, inclusive.
+    period_start = date.fromisoformat(period + "-01")
+    previous_month = period_start - timedelta(days=1)
+
+    window_start = previous_month.replace(day=25)
+    window_end = period_start.replace(day=5)
+
+    due_day = date.fromisoformat(due)
+
+    require(
+        window_start <= due_day <= window_end,
+        "Target due date must be between "
+        f"{window_start.isoformat()} and "
+        f"{window_end.isoformat()}."
+    )
+
+    require(
+        project["start_date"] <= due <= project["due_date"],
+        "Target deadline must fall within the project period"
+    )
     deliverable = next((d for d in project["deliverables"] if d["id"] == data.get("deliverable_id")), None)
     require(deliverable, "Select a project deliverable")
     require(due <= deliverable["due_date"], "Target deadline must be on or before the deliverable deadline")

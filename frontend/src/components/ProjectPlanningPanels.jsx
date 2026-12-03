@@ -16,6 +16,37 @@ export function TargetForm({ options, projects, month, onClose, onSaved }) {
   const submitting = useRef(false);
   const [busy, setBusy] = useState(false);
   const project = projects.find(p => p._id === form.project_id);
+
+  // Monthly target window:
+  // Previous month's 25th to selected month's 5th.
+  const [targetYear, targetMonth] = String(month).split('-').map(Number);
+
+  const previousMonthDate = new Date(
+    Date.UTC(targetYear, targetMonth - 2, 25)
+  );
+
+  const targetWindowStart =
+    previousMonthDate.toISOString().slice(0, 10);
+
+  const targetWindowEnd = `${month}-05`;
+
+  const selectedDeliverable = project?.deliverables?.find(
+    d => d.id === form.deliverable_id
+  );
+
+  const targetMinDate = [
+    targetWindowStart,
+    project?.start_date
+  ].filter(Boolean).sort().at(-1);
+
+  const targetMaxDate = [
+    targetWindowEnd,
+    project?.due_date,
+    selectedDeliverable?.due_date
+  ].filter(Boolean).sort()[0];
+
+  const targetWindowAvailable =
+    targetMinDate <= targetMaxDate;
   const people = options.employees.filter(e => e.is_active !== false && [...(project?.assigned_employee_ids || []), ...(project?.collaborator_ids || []), project?.team_leader_id].includes(e.id));
   const activities = [...new Set(options.master.tasks.filter(t => t.function === project?.function).map(t => t.activity))];
   const selected = form.employee_ids.filter(id => people.some(p => p.id === id));
@@ -30,7 +61,29 @@ export function TargetForm({ options, projects, month, onClose, onSaved }) {
   async function submit(e) {
     e.preventDefault();
     if (submitting.current) return;
-    if (!selected.length) { setError('Select at least one responsible employee.'); return; }
+    if (!selected.length) {
+      setError('Select at least one responsible employee.');
+      return;
+    }
+
+    if (!targetWindowAvailable) {
+      setError(
+        'No valid target deadline is available within the selected project and deliverable period.'
+      );
+      return;
+    }
+
+    if (
+      !form.due_date ||
+      form.due_date < targetMinDate ||
+      form.due_date > targetMaxDate
+    ) {
+      setError(
+        `Select a target due date between ${dateLabel(targetMinDate)} and ${dateLabel(targetMaxDate)}.`
+      );
+      return;
+    }
+
     submitting.current = true; setBusy(true); setError('');
     try {
       const result = await planning('/targets', { ...form, employee_ids: selected }, 'POST');
@@ -67,7 +120,24 @@ export function TargetForm({ options, projects, month, onClose, onSaved }) {
       <Field label="Monthly target / output" wide><textarea required value={form.output} onChange={e => change('output', e.target.value)} placeholder="Describe a measurable result" rows={2} /></Field>
       <Field label="Unit"><select value={form.unit} onChange={e => change('unit', e.target.value)}>{options.master.units.map(u => <option key={u}>{u}</option>)}</select></Field>
       <Field label="Target quantity per employee"><input type="number" required min="0.000001" step="any" value={form.quantity} onChange={e => change('quantity', e.target.value)} /></Field>
-      <Field label="Target due date"><input type="date" required min={[`${month}-01`, project?.start_date || ''].sort().at(-1)} max={project?.deliverables?.find(d => d.id === form.deliverable_id)?.due_date || project?.due_date} value={form.due_date} onChange={e => change('due_date', e.target.value)} /></Field>
+      <Field
+        label="Target due date"
+        hint={
+          targetWindowAvailable
+            ? `Allowed: ${dateLabel(targetMinDate)} to ${dateLabel(targetMaxDate)}`
+            : 'No valid deadline within this project and deliverable period.'
+        }
+      >
+        <input
+          type="date"
+          required
+          min={targetMinDate}
+          max={targetMaxDate}
+          disabled={!targetWindowAvailable}
+          value={form.due_date}
+          onChange={e => change('due_date', e.target.value)}
+        />
+      </Field>
       <Field label="Priority"><select value={form.priority} onChange={e => change('priority', e.target.value)}>{options.master.priorities.map(v => <option key={v}>{v}</option>)}</select></Field>
       <Field label="Expected evidence" wide><input value={form.expected_evidence} onChange={e => change('expected_evidence', e.target.value)} placeholder="Report, dataset, shared document or other result" /></Field>
       <label className="pw-check pw-wide"><input type="checkbox" checked={form.evidence_required} onChange={e => change('evidence_required', e.target.checked)} /> Require an evidence link for completed work</label>
