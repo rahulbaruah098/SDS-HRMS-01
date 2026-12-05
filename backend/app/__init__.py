@@ -550,4 +550,6 @@ def create_app():
     start_worker(app)
     from app.services.attendance_compliance_worker import start_worker as start_compliance_worker
     start_compliance_worker(app)
+    from app.services.notice_lifecycle_worker import start_worker as start_notice_worker
+    start_notice_worker(app)
     return app

@@ -79,6 +79,7 @@ def terminal_update(now):
         'status': 'Resigned',
         'employment_status': 'Resigned',
         'employee_status': 'Resigned',
+        'exit_type': 'Resigned',
         'skip_login': True,
         'notice_status': 'completed',
         'notice_completed_at': now,
@@ -195,6 +196,9 @@ def preserve_separated_employee(existing, incoming, today=None):
 
         elif field in payload:
             payload.pop(field, None)
+
+    if completed_notice:
+        payload["exit_type"] = "Resigned"
 
     # Separation lifecycle fields must not be reset by
     # stale Employee Master forms.

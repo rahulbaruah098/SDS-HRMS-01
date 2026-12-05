@@ -63,7 +63,7 @@ def run():
                 env=dict(os.environ)
                 env.pop('NOTICE_PERIOD_ENABLED',None)
                 action=['--tenant',t]
-            command=[sys.executable,str(backend/'scripts'/'notice_period_reconcile.py'),*action]
+            command=[sys.executable,'-m','scripts.notice_period_reconcile',*action]
             result=subprocess.run(command,cwd=str(backend),env=env,check=False)
             if result.returncode:
                 failures+=1

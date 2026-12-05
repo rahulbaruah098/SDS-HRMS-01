@@ -75,21 +75,22 @@ def terminal_state_consistent(employee):
                 'status',
                 'employment_status',
                 'employee_status',
+                'exit_type',
             )
         )
     )
 
 
-def run():
+def run(argv=None, app=None, scheduled=False):
     parser = argparse.ArgumentParser()
     parser.add_argument('--tenant', required=True)
     parser.add_argument('--apply', action='store_true')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     tenant = args.tenant.strip()
     if not tenant:
         parser.error('--tenant is required')
 
-    app = create_app()
+    app = app if app is not None else create_app()
     with app.app_context():
         db = get_db()
         today = local_today().isoformat()
@@ -115,8 +116,12 @@ def run():
         if not args.apply:
             print('DRY RUN. No writes performed.')
             return
-        if os.getenv('NOTICE_PERIOD_ENABLED') != '1':
-            raise SystemExit('Refusing to apply: NOTICE_PERIOD_ENABLED=1 required')
+        permitted = (
+            os.getenv('NOTICE_LIFECYCLE_WORKER') == '1' if scheduled
+            else os.getenv('NOTICE_PERIOD_ENABLED') == '1'
+        )
+        if not permitted:
+            raise SystemExit('Refusing to apply: explicit notice reconciliation permission required')
 
         # Fail closed until a unique event key exists. Without it concurrent
         # upserts could create duplicate transition audit records.
@@ -241,6 +246,7 @@ def run():
                             'notice_updated_at': employee.get('notice_updated_at'),
                             'updated_at': employee.get('updated_at'),
                             'user_id': employee.get('user_id'),
+                            'exit_type': employee.get('exit_type'),
                         }
 
                         final = terminal_update(now)
