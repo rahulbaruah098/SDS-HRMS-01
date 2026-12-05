@@ -432,6 +432,7 @@ def employee_options():
             "message": "Only HR/Admin can load employee options"
         }), 403
 
+    from app.services.active_employee_scope import active_employee_fields
     db = get_db()
     tenant_id = current_tenant_id()
 
@@ -439,9 +440,7 @@ def employee_options():
         db.employees
         .find({
             "tenant_id": tenant_id,
-            "is_deleted": {"$ne": True},
-            "is_alumni": {"$ne": True},
-            "status": {"$nin": ["Resigned", "Inactive", "inactive", "resigned"]},
+            **active_employee_fields(),
         })
         .sort("name", 1)
     )

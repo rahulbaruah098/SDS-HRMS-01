@@ -1187,7 +1187,9 @@ def rollback_employee_login_user(db, previous_user=None, current_user=None):
 
 
 def find_employee_user(db, employee_doc):
-    tenant_id = employee_doc.get("tenant_id") or current_tenant_id()
+    tenant_id = employee_doc.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        return None
 
     user_id = employee_doc.get("user_id")
     user_obj_id = safe_object_id(user_id)
@@ -1228,8 +1230,11 @@ def build_user_sync_payload(employee_doc, existing_user=None):
         or employee_doc.get("code")
     )
 
+    from app.services.notice_period_service import notice_exit_due
+
     is_active = not (
-        status.lower() in {"inactive", "disabled", "deleted", "resigned", "resign", "left", "terminated", "retired", "alumni", "ex-employee", "ex_employee"}
+        notice_exit_due(employee_doc)
+        or status.lower() in {"inactive", "disabled", "deleted", "resigned", "resign", "left", "terminated", "retired", "alumni", "ex-employee", "ex_employee"}
         or truthy(employee_doc.get("is_alumni"))
         or (
             bool(normalize_text(employee_doc.get("last_working_date")))
@@ -1456,13 +1461,19 @@ def sync_employee_login_user(db, employee_doc):
 
 
 def deactivate_employee_login_user(db, employee_doc):
+    tenant_id = employee_doc.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        return
     user = find_employee_user(db, employee_doc)
 
-    if not user:
+    if not user or user.get("tenant_id") != tenant_id:
+        return
+    if (str(employee_doc.get("user_id") or "") != str(user["_id"])
+            and str(user.get("employee_ref_id") or "") != str(employee_doc["_id"])):
         return
 
     db.users.update_one(
-        {"_id": user["_id"]},
+        {"_id": user["_id"], "tenant_id": tenant_id},
         {
             "$set": {
                 "is_active": False,
@@ -1483,6 +1494,7 @@ def deactivate_employee_login_user(db, employee_doc):
     db.auth_sessions.update_many(
         {
             "user_id": str(user["_id"]),
+            "tenant_id": tenant_id,
             "is_revoked": {"$ne": True},
         },
         {
@@ -1505,7 +1517,9 @@ def deactivate_employee_celebrations(db, employee_doc):
     if not employee_doc:
         return
 
-    tenant_id = normalize_text(employee_doc.get("tenant_id") or current_tenant_id())
+    tenant_id = employee_doc.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        return
     employee_object_id = employee_doc.get("_id")
     employee_id = normalize_text(employee_object_id)
     employee_user_id = normalize_text(
@@ -1560,7 +1574,7 @@ def deactivate_employee_celebrations(db, employee_doc):
         return
 
     db.celebrations.update_many(
-        {"_id": {"$in": celebration_ids}},
+        {"_id": {"$in": celebration_ids}, "tenant_id": tenant_id},
         {
             "$set": {
                 "status": "inactive",
@@ -2179,12 +2193,45 @@ def and_query(base_query, extra_query):
 
 
 def employee_alumni_query():
+
+    from app.services.notice_period_service import local_today
+
+    today = local_today().isoformat()
+
     return {
         "$or": [
             {"is_alumni": True},
             {"status": ALUMNI_STATUS_REGEX},
             {"employment_status": ALUMNI_STATUS_REGEX},
             {"employee_status": ALUMNI_STATUS_REGEX},
+
+            # A completed notice period remains Alumni.
+            {"notice_status": "completed"},
+
+            # Employees whose authorized notice period has
+            # expired must be visible in the Alumni list,
+            # even before persistent reconciliation.
+            {
+                "$and": [
+                    {
+                        "notice_status": {
+                            "$in": [
+                                "scheduled",
+                                "serving",
+                                "due_for_alumni",
+                            ]
+                        }
+                    },
+                    {
+                        "last_working_day": {
+                            "$regex": r"^\d{4}-\d{2}-\d{2}$",
+                            "$lt": today,
+                        }
+                    },
+                ]
+            },
+
+            # Preserve existing immediate-resignation logic.
             {"$and": [
                 {"last_working_date": {"$exists": True, "$nin": [None, ""]}},
                 {"notice_start_date": {"$in": [None, ""]}},
@@ -2200,6 +2247,13 @@ def employee_active_query():
 def employee_is_alumni_payload(payload):
     if not payload:
         return False
+
+    from app.services.notice_period_service import (
+        notice_separation_confirmed,
+    )
+
+    if notice_separation_confirmed(payload):
+        return True
 
     if truthy(payload.get("is_alumni")):
         return True
@@ -4667,6 +4721,14 @@ def create_collection_item(collection):
         return jsonify(result), 201
 
     payload = clean_payload(data)
+    # Tenant identity is assigned by the server, never by an ordinary caller.
+    selected_tenant = normalize_text(request.args.get("tenant_id")) if is_super_admin() else ""
+    write_tenant = selected_tenant or current_tenant_id()
+    if not isinstance(write_tenant, str) or not write_tenant.strip():
+        return jsonify({"message": "Company assignment is required"}), 403
+    if payload.get("tenant_id") not in (None, "", write_tenant):
+        return jsonify({"message": "Cross-company creation is not allowed"}), 403
+    payload["tenant_id"] = write_tenant
     raw_password = data.get("password") or data.get("new_password")
     employee_login_user_before = None
     employee_login_user = None
@@ -4702,7 +4764,7 @@ def create_collection_item(collection):
     mongo_collection = get_collection(db, collection)
     now = now_utc()
 
-    payload.setdefault("tenant_id", current_tenant_id())
+    payload["tenant_id"] = write_tenant
 
     if collection == "employees":
         # Every newly created employee login starts with the same documented
@@ -4956,7 +5018,7 @@ def update_collection_item(collection, item_id):
     mongo_collection = get_collection(db, collection)
 
     q = scoped_query_for_collection(db, collection)
-    q["_id"] = item_obj_id
+    q = and_query(q, {"_id": item_obj_id})
 
     existing = mongo_collection.find_one(q)
 
@@ -4964,6 +5026,14 @@ def update_collection_item(collection, item_id):
         return jsonify({"message": "Record not found or not in your scope"}), 404
 
     payload = clean_payload(data)
+    # An update may not move a record to another company. The existing record
+    # has already passed the caller's tenant and role scope.
+    record_tenant = existing.get("tenant_id")
+    if not is_super_admin() and record_tenant != current_tenant_id():
+        return jsonify({"message": "Record not found or not in your scope"}), 404
+    if payload.get("tenant_id") not in (None, "", record_tenant):
+        return jsonify({"message": "Company assignment cannot be changed here"}), 403
+    payload.pop("tenant_id", None)
     employee_login_user_before = None
 
     if collection == "employees":
@@ -5012,11 +5082,11 @@ def update_collection_item(collection, item_id):
         })
 
         mongo_collection.update_one(
-            {"_id": item_obj_id},
+            {"_id": item_obj_id, "tenant_id": record_tenant},
             {"$set": payload},
         )
 
-        updated = mongo_collection.find_one({"_id": item_obj_id})
+        updated = mongo_collection.find_one({"_id": item_obj_id, "tenant_id": record_tenant})
 
         user_id = updated.get("user_id") if updated else ""
         user_obj_id = safe_object_id(user_id)
@@ -5034,7 +5104,7 @@ def update_collection_item(collection, item_id):
 
         if user_obj_id:
             db.users.update_one(
-                {"_id": user_obj_id},
+                {"_id": user_obj_id, "tenant_id": record_tenant},
                 {"$set": user_avatar_payload},
             )
         else:
@@ -5101,11 +5171,11 @@ def update_collection_item(collection, item_id):
         })
 
         mongo_collection.update_one(
-            {"_id": item_obj_id},
+            {"_id": item_obj_id, "tenant_id": record_tenant},
             {"$set": payload},
         )
 
-        updated = mongo_collection.find_one({"_id": item_obj_id})
+        updated = mongo_collection.find_one({"_id": item_obj_id, "tenant_id": record_tenant})
 
         user_payload = {
             "updated_at": now_utc(),
@@ -5159,7 +5229,7 @@ def update_collection_item(collection, item_id):
 
             if user_obj_id:
                 db.users.update_one(
-                    {"_id": user_obj_id},
+                    {"_id": user_obj_id, "tenant_id": record_tenant},
                     {"$set": user_payload},
                 )
             else:
@@ -5201,6 +5271,17 @@ def update_collection_item(collection, item_id):
         # supposedly removed image back.
         if PROFILE_COVER_IMAGE_FIELDS.intersection(payload.keys()):
             apply_cover_image_aliases(payload)
+
+        from app.services.notice_period_service import (
+            preserve_separated_employee,
+        )
+
+        # Preserve the existing separation state BEFORE
+        # combining employee master data with incoming form fields.
+        payload = preserve_separated_employee(
+            existing,
+            payload
+        )
 
         merged_employee = dict(existing)
         merged_employee.update(payload)
@@ -5331,7 +5412,7 @@ def update_collection_item(collection, item_id):
 
     try:
         mongo_collection.update_one(
-            {"_id": item_obj_id},
+            {"_id": item_obj_id, "tenant_id": record_tenant},
             {"$set": payload},
         )
     except DuplicateKeyError:
@@ -5344,7 +5425,7 @@ def update_collection_item(collection, item_id):
             "message": "A record with the same unique value already exists"
         }), 409
 
-    updated = mongo_collection.find_one({"_id": item_obj_id})
+    updated = mongo_collection.find_one({"_id": item_obj_id, "tenant_id": record_tenant})
 
     if collection == "employees":
         if employee_is_alumni_payload(updated):
@@ -5366,7 +5447,7 @@ def update_collection_item(collection, item_id):
 
             if user_error:
                 mongo_collection.replace_one(
-                    {"_id": existing["_id"]},
+                    {"_id": existing["_id"], "tenant_id": record_tenant},
                     existing,
                     upsert=True,
                 )
@@ -5380,7 +5461,7 @@ def update_collection_item(collection, item_id):
             if user and normalize_text(updated.get("user_id")) != str(user["_id"]):
                 try:
                     mongo_collection.update_one(
-                        {"_id": item_obj_id},
+                        {"_id": item_obj_id, "tenant_id": record_tenant},
                         {"$set": {
                             "user_id": str(user["_id"]),
                             "updated_at": now_utc(),
@@ -5390,7 +5471,7 @@ def update_collection_item(collection, item_id):
                     )
                 except DuplicateKeyError:
                     mongo_collection.replace_one(
-                        {"_id": existing["_id"]},
+                        {"_id": existing["_id"], "tenant_id": record_tenant},
                         existing,
                         upsert=True,
                     )
@@ -5403,19 +5484,19 @@ def update_collection_item(collection, item_id):
                         "message": "This login account is already linked to another active employee in this company"
                     }), 409
 
-            updated = mongo_collection.find_one({"_id": item_obj_id})
+            updated = mongo_collection.find_one({"_id": item_obj_id, "tenant_id": record_tenant})
 
             for leave_type in BALANCE_LEAVE_TYPES:
                 ensure_leave_balance(db, updated, leave_type)
 
-        updated = mongo_collection.find_one({"_id": item_obj_id})
+        updated = mongo_collection.find_one({"_id": item_obj_id, "tenant_id": record_tenant})
 
     if collection == "projects":
         mongo_collection.update_one(
-            {"_id": item_obj_id},
+            {"_id": item_obj_id, "tenant_id": record_tenant},
             {"$set": {"project_team_tree": build_project_team_tree(db, updated)}},
         )
-        updated = mongo_collection.find_one({"_id": item_obj_id})
+        updated = mongo_collection.find_one({"_id": item_obj_id, "tenant_id": record_tenant})
 
     audit("update", collection, item_id, payload)
 

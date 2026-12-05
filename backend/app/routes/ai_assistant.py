@@ -238,14 +238,8 @@ def _known_employee_names_for_prompt(user_context, limit=24):
         if now_ts - cached_at <= VOICE_EMPLOYEE_NAME_CACHE_SECONDS:
             return cached.get("names", [])
 
-    query = {"is_deleted": {"$ne": True}}
-
-    if tenant_values:
-        query["$or"] = [
-            {"tenant_id": {"$in": tenant_values}},
-            {"company_id": {"$in": tenant_values}},
-            {"tenant": {"$in": tenant_values}},
-        ]
+    from app.services.active_employee_scope import active_employee_fields
+    query = {"tenant_id": tenant_id, **active_employee_fields()}
 
     names = []
 
@@ -504,30 +498,10 @@ def _id_variants(value):
 
 
 def _record_matches_tenant(record, tenant_id):
-    """
-    Return True only when a record is demonstrably associated with tenant_id.
-
-    Records without tenant/company markers are not trusted as tenant-scoped
-    embedded employee records when a tenant is known.
-    """
-
-    record = record or {}
-    tenant_values = _id_variants(tenant_id)
-
-    if not tenant_values:
-        return True
-
-    candidate_values = []
-    for key in ("tenant_id", "company_id", "tenant"):
-        candidate_values.extend(_id_variants(record.get(key)))
-
-    if not candidate_values:
-        return False
-
-    candidate_text = {_safe_str(value) for value in candidate_values if value}
-    tenant_text = {_safe_str(value) for value in tenant_values if value}
-
-    return bool(candidate_text.intersection(tenant_text))
+    """Require the canonical tenant marker, not legacy aliases."""
+    return bool(isinstance(tenant_id, str) and tenant_id.strip()
+                and isinstance(record, dict)
+                and record.get("tenant_id") == tenant_id)
 
 
 def _first_non_empty(*values):
@@ -808,6 +782,8 @@ def _find_employee_for_user(current_user, tenant_id):
     db = get_db()
 
     current_user = current_user or {}
+    if not isinstance(tenant_id, str) or not tenant_id.strip() or current_user.get("tenant_id") != tenant_id:
+        return {}
 
     nested_employee = (
         current_user.get("employee")
@@ -819,9 +795,7 @@ def _find_employee_for_user(current_user, tenant_id):
     if isinstance(nested_employee, dict):
         nested_name = _display_name_from_record(nested_employee)
 
-        # Embedded profile data may be used directly only when there is no
-        # tenant context or when the embedded record itself proves it belongs
-        # to the authenticated tenant.
+        # Embedded profiles must prove canonical tenant ownership.
         if (
             nested_name
             and nested_name.lower() != "employee"
@@ -829,6 +803,8 @@ def _find_employee_for_user(current_user, tenant_id):
         ):
             return _safe_doc(nested_employee)
 
+    if not isinstance(nested_employee, dict):
+        nested_employee = {}
     user_id = current_user.get("_id") or current_user.get("id")
 
     email = (
@@ -877,7 +853,6 @@ def _find_employee_for_user(current_user, tenant_id):
 
     user_values = _id_variants(user_id)
     employee_values = _id_variants(employee_id)
-    tenant_values = _id_variants(tenant_id)
 
     or_parts = []
 
@@ -930,36 +905,12 @@ def _find_employee_for_user(current_user, tenant_id):
     if not or_parts:
         return {}
 
-    base_query = {"$or": or_parts}
-
-    if tenant_values:
-        query_with_tenant = {
-            "$and": [
-                base_query,
-                {
-                    "$or": [
-                        {"tenant_id": {"$in": tenant_values}},
-                        {"company_id": {"$in": tenant_values}},
-                        {"tenant": {"$in": tenant_values}},
-                    ]
-                },
-            ]
-        }
-
-        employee = db.employees.find_one(query_with_tenant)
-
-        if employee:
-            return _safe_doc(employee)
-
-        # Critical multi-tenant rule: when a tenant is known, never fall back
-        # to the same employee identifiers without tenant scoping.
-        return {}
-
-    # A truly tenant-less request may still use the identifier query. In normal
-    # tenant HRMS traffic tenant_module_required() supplies tenant context.
-    employee = db.employees.find_one(base_query)
-
-    return _safe_doc(employee)
+    employee = db.employees.find_one({
+        "tenant_id": tenant_id,
+        "is_deleted": {"$ne": True},
+        "$or": or_parts,
+    })
+    return _safe_doc(employee) if employee else {}
 
 
 def _find_tenant_for_user(tenant_id):

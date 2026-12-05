@@ -128,6 +128,7 @@ def _direct_manager_user_ids(db, claimant_user_id):
     the employee's HR designation contains "Manager". Retain established
     Accounts Manager role/designation eligibility as a compatibility path.
     """
+    from app.services.active_employee_scope import active_employee_fields, employee_is_active
     tenant = current_tenant_id()
     active = {'is_deleted': {'$ne': True}, 'is_active': {'$ne': False},
               'status': {'$nin': ['inactive', 'disabled', 'suspended']}}
@@ -137,7 +138,7 @@ def _direct_manager_user_ids(db, claimant_user_id):
     result = {str(u['_id']) for u in db.users.find(query) if u.get('_id')}
     # Compatibility: include account users authorized through legacy manager
     # designations, without requiring every Finance user to have that title.
-    candidates = db.employees.find({'tenant_id': tenant, 'is_deleted': {'$ne': True},
+    candidates = db.employees.find({'tenant_id': tenant, **active_employee_fields(),
         'designation': {'$regex': r'^(accounts manager|manager accounts|finance manager|manager finance|manager of accounts)$',
                         '$options': 'i'}})
     for candidate in candidates:
@@ -154,6 +155,12 @@ def _direct_manager_user_ids(db, claimant_user_id):
                  for role in [user.get('role'), *raw_roles] if role}
         if can_mark_paid(roles, candidate):
             result.add(str(user['_id']))
+    # Finance-only service accounts may have no employee record; a linked
+    # former employee must not receive newly routed approval authority.
+    for uid in tuple(result):
+        linked = db.employees.find_one({'tenant_id': tenant, 'user_id': uid})
+        if linked and not employee_is_active(linked):
+            result.discard(uid)
     result.discard(str(claimant_user_id))
     return sorted(result)
 

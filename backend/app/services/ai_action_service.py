@@ -785,20 +785,9 @@ def detect_action_intent(question):
 
 def _tenant_match_filter(user_context=None):
     tenant_id = _tenant_id(user_context)
-    values = _id_variants(tenant_id)
-
-    if not values:
-        # Returning an impossible filter is safer than returning {} because many
-        # action-option helpers compose this filter dynamically.
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
         return {"_id": {"$exists": False}}
-
-    return {
-        "$or": [
-            {"tenant_id": {"$in": values}},
-            {"company_id": {"$in": values}},
-            {"tenant": {"$in": values}},
-        ]
-    }
+    return {"tenant_id": tenant_id}
 
 
 def _department(user_context=None):

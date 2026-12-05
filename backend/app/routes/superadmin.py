@@ -482,10 +482,11 @@ def find_tenant_for_superadmin(db, tenant_id):
 
 
 def active_employee_count(db, tenant_id):
+    from app.services.active_employee_scope import active_employee_fields
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        return 0
     return db.employees.count_documents({
-        "tenant_id": tenant_id,
-        "status": {"$nin": ["Inactive", "inactive", "disabled", "Disabled"]},
-        "is_deleted": {"$ne": True},
+        "tenant_id": tenant_id, **active_employee_fields(),
     })
 
 
@@ -1103,6 +1104,10 @@ def employee_code(employee_doc):
 def employee_is_departed(employee_doc):
     if not employee_doc:
         return False
+
+    from app.services.notice_period_service import notice_separation_confirmed
+    if notice_separation_confirmed(employee_doc):
+        return True
 
     departed = {
         "resigned", "resign", "left", "terminated",

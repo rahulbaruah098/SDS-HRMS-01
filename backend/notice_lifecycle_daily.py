@@ -7,12 +7,20 @@ from pathlib import Path
 
 
 def tenants_from_db(db):
-    # Only employees on scheduled/serving notice, or interrupted completed exits.
-    query = {'tenant_id': {'$type': 'string'}, 'is_deleted': {'$ne': True},
-             '$or': [{'notice_status': {'$in': ['scheduled', 'serving']},
-                      'is_alumni': {'$ne': True}},
-                     {'notice_status': 'completed',
-                      'notice_completed_at': {'$exists': True}}]}
+    # Include overdue notice periods and interrupted completed
+    # separations, including inconsistent Alumni flags.
+    query = {
+        'tenant_id': {'$type': 'string'},
+        'is_deleted': {'$ne': True},
+        'notice_status': {
+            '$in': [
+                'scheduled',
+                'serving',
+                'due_for_alumni',
+                'completed',
+            ]
+        },
+    }
     return sorted(x for x in db.employees.distinct('tenant_id', query) if x and isinstance(x, str))
 
 

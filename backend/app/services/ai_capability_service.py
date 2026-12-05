@@ -121,18 +121,10 @@ def _employee_values(user_context=None):
 
 
 def _tenant_query(user_context=None):
-    values = _tenant_values(user_context)
-
-    if not values:
+    tenant_id = (user_context or {}).get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
         return {}
-
-    return {
-        "$or": [
-            {"tenant_id": {"$in": values}},
-            {"company_id": {"$in": values}},
-            {"tenant": {"$in": values}},
-        ]
-    }
+    return {"tenant_id": tenant_id}
 
 
 
@@ -1522,7 +1514,9 @@ def _department_match_query(department):
 
 
 def _active_employee_query_parts():
+    from app.services.active_employee_scope import active_employee_fields
     return [
+        active_employee_fields(),
         {"is_deleted": {"$ne": True}},
         {"deleted": {"$ne": True}},
         {"is_active": {"$ne": False}},
@@ -2081,30 +2075,13 @@ def _latest_subscription_document(user_context=None):
 
 def _active_employee_count(user_context=None):
     tenant_query = _tenant_query(user_context)
-
     if not tenant_query:
         return None
-
-    query = {
-        "$and": [
-            tenant_query,
-            {
-                "$or": [
-                    {"is_deleted": {"$exists": False}},
-                    {"is_deleted": False},
-                ]
-            },
-            {
-                "$or": [
-                    {"status": {"$exists": False}},
-                    {"status": {"$nin": ["inactive", "resigned", "alumni", "deleted"]}},
-                ]
-            },
-        ]
-    }
-
+    from app.services.active_employee_scope import active_employee_fields
     try:
-        return get_db().employees.count_documents(query)
+        return get_db().employees.count_documents({
+            **tenant_query, **active_employee_fields(),
+        })
     except Exception:
         return None
 

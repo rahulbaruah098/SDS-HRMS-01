@@ -9,7 +9,75 @@ from datetime import datetime, timezone
 from bson import ObjectId
 from app import create_app
 from app.extensions import get_db
-from app.services.notice_period_service import local_today, terminal_update
+from app.services.notice_period_service import (
+    local_today,
+    terminal_update,
+    parse_day,
+    validate_schedule,
+    notice_separation_confirmed,
+)
+
+
+def eligible_separation(employee, today):
+    # A worker must never permanently separate an employee
+    # using malformed, cancelled or future notice dates.
+    if not employee or employee.get('is_deleted') is True:
+        return False
+
+    status = employee.get('notice_status')
+
+    if status not in (
+        'scheduled',
+        'serving',
+        'due_for_alumni',
+        'completed',
+    ):
+        return False
+
+    try:
+        deadline = parse_day(employee.get('last_working_day'))
+
+        if deadline >= today:
+            return False
+
+        if status != 'completed':
+            validate_schedule(
+                employee.get('resignation_date'),
+                employee.get('notice_start_date'),
+                employee.get('last_working_day'),
+            )
+
+    except (ValueError, TypeError):
+        return False
+
+    return notice_separation_confirmed(
+        employee, today
+    )
+
+
+def terminal_state_consistent(employee):
+    if not employee:
+        return False
+
+    return (
+        employee.get('is_alumni') is True
+        and employee.get('is_active') is False
+        and employee.get('active') is False
+        and employee.get('skip_login') is True
+        and employee.get('notice_status') == 'completed'
+        and bool(employee.get('notice_completed_at'))
+        and employee.get('last_working_date')
+            == employee.get('last_working_day')
+        and all(
+            str(employee.get(field) or '').strip().lower()
+                == 'resigned'
+            for field in (
+                'status',
+                'employment_status',
+                'employee_status',
+            )
+        )
+    )
 
 
 def run():
@@ -27,14 +95,19 @@ def run():
         today = local_today().isoformat()
         base = {
             'tenant_id': tenant,
-            'last_working_day': {'$lt': today, '$type': 'string'},
+            'last_working_day': {
+                '$lt': today,
+                '$type': 'string',
+            },
             'is_deleted': {'$ne': True},
-            '$or': [
-                {'notice_status': {'$in': ['scheduled', 'serving']},
-                 'is_alumni': {'$ne': True}},
-                {'notice_status': 'completed',
-                 'notice_completed_at': {'$exists': True}},
-            ],
+            'notice_status': {
+                '$in': [
+                    'scheduled',
+                    'serving',
+                    'due_for_alumni',
+                    'completed',
+                ]
+            },
         }
         rows = list(db.employees.find(base))
         print('Tenant:', tenant, 'Due/retry candidates:', len(rows),
@@ -106,25 +179,47 @@ def run():
                         'tenant_id': tenant,
                         'is_deleted': {'$ne': True},
                     })
-                    if not employee or employee.get('notice_status') not in (
-                        'scheduled', 'serving', 'completed',
-                    ):
-                        continue
-                    if employee.get('last_working_day') != row.get('last_working_day'):
-                        continue
-                    if employee.get('notice_status') == 'completed':
-                        if not employee.get('notice_completed_at'):
-                            continue
-                    elif employee.get('is_alumni') is True:
-                        continue
-                    if db.notice_period_events.find_one(event_filter, {'_id': 1}):
+                    if not employee:
                         continue
 
-                    user = find_employee_user(db, employee)
-                    if not user or str(user.get('tenant_id')) != tenant:
-                        raise RuntimeError('Linked tenant user not found')
-                    if employee.get('user_id') and str(user['_id']) != str(employee['user_id']):
-                        raise RuntimeError('Employee-user linkage mismatch')
+                    if employee.get('last_working_day') != row.get('last_working_day'):
+                        continue
+
+                    if not eligible_separation(
+                        employee, parse_day(today)
+                    ):
+                        if employee.get('notice_status') in (
+                            'scheduled',
+                            'serving',
+                            'due_for_alumni',
+                            'completed',
+                        ):
+                            raise RuntimeError(
+                                'Notice dates require HR review'
+                            )
+                        continue
+
+                    existing_event = db.notice_period_events.find_one(
+                        event_filter, {'_id': 1}
+                    )
+
+                    if existing_event and terminal_state_consistent(employee):
+                        # A previous audit event is not proof that login access
+                        # remains disabled. Recheck the exact linked tenant account.
+                        uid = employee.get('user_id')
+                        account = db.users.find_one({
+                            '_id': ObjectId(str(uid)), 'tenant_id': tenant,
+                        }) if uid and ObjectId.is_valid(str(uid)) else None
+                        if (account and account.get('is_active') is False
+                                and str(account.get('status') or '').lower() == 'inactive'
+                                and not db.auth_sessions.count_documents({
+                                    'tenant_id': tenant, 'user_id': str(uid),
+                                    'is_revoked': {'$ne': True},
+                                })):
+                            continue
+
+                    # Employee status is reconciled first.
+                    # Login linkage is validated separately afterward.
 
                     # Claim the terminal employee state BEFORE disabling access.
                     # A concurrent HR cancellation wins by changing the CAS fields;
@@ -132,24 +227,90 @@ def run():
                     # CAS succeeds, authentication guards reject this Alumni record
                     # while user/session cleanup is retried if interrupted.
                     now = datetime.now(timezone.utc)
-                    if employee['notice_status'] != 'completed':
+                    if not terminal_state_consistent(employee):
+
                         exact = {
-                            '_id': employee_id, 'tenant_id': tenant,
+                            '_id': employee_id,
+                            'tenant_id': tenant,
                             'is_deleted': {'$ne': True},
                             'notice_status': employee['notice_status'],
                             'last_working_day': employee['last_working_day'],
                             'notice_start_date': employee.get('notice_start_date'),
                             'resignation_date': employee.get('resignation_date'),
-                            'is_alumni': {'$ne': True},
+                            'is_alumni': employee.get('is_alumni'),
+                            'notice_updated_at': employee.get('notice_updated_at'),
+                            'updated_at': employee.get('updated_at'),
+                            'user_id': employee.get('user_id'),
                         }
+
                         final = terminal_update(now)
-                        final['last_working_date'] = employee['last_working_day']
-                        result = db.employees.update_one(exact, {'$set': final})
-                        if result.modified_count != 1:
-                            raise RuntimeError('Employee state changed during finalization')
-                        transitioned += 1
+
+                        # Preserve the original completion timestamp
+                        # when recovering an inconsistent record.
+                        if employee.get('notice_completed_at'):
+                            final['notice_completed_at'] = (
+                                employee['notice_completed_at']
+                            )
+
+                        final['last_working_date'] = (
+                            employee['last_working_day']
+                        )
+
+                        result = db.employees.update_one(
+                            exact, {'$set': final}
+                        )
+
+                        if result.matched_count != 1:
+                            raise RuntimeError(
+                                'Employee state changed during finalization'
+                            )
+
+                        if employee['notice_status'] == 'completed':
+                            retried += 1
+                        else:
+                            transitioned += 1
+
                     else:
                         retried += 1
+
+                    # Read the persisted terminal state before
+                    # performing account-related cleanup.
+                    employee = db.employees.find_one({
+                        '_id': employee_id,
+                        'tenant_id': tenant,
+                        'is_deleted': {'$ne': True},
+                    })
+
+                    if not terminal_state_consistent(employee):
+                        raise RuntimeError(
+                            'Terminal employee state could not be verified'
+                        )
+
+                    # A missing or ambiguous login must not prevent
+                    # valid employment separation. Keep the cleanup
+                    # pending rather than disable an unverified account.
+                    user = find_employee_user(db, employee)
+
+                    if not user:
+                        raise RuntimeError(
+                            'Employee moved to Alumni; '
+                            'linked login requires HR review'
+                        )
+
+                    if str(user.get('tenant_id')) != tenant:
+                        raise RuntimeError(
+                            'Employee moved to Alumni; '
+                            'cross-tenant account cleanup rejected'
+                        )
+
+                    if (
+                        not employee.get('user_id')
+                        or str(user['_id']) != str(employee['user_id'])
+                    ):
+                        raise RuntimeError(
+                            'Employee moved to Alumni; '
+                            'canonical login linkage requires HR review'
+                        )
 
                     # Cleanup may fail after finalization: completed employees
                     # without a completion event remain retry candidates. The
@@ -157,7 +318,7 @@ def run():
                     deactivate_employee_login_user(db, employee)
                     user_id = str(user['_id'])
                     db.auth_sessions.update_many(
-                        {'user_id': user_id, 'is_revoked': {'$ne': True}},
+                        {'tenant_id': tenant, 'user_id': user_id, 'is_revoked': {'$ne': True}},
                         {'$set': {'is_revoked': True, 'revoked_at': now,
                                   'updated_at': now}},
                     )
@@ -167,7 +328,7 @@ def run():
                     if str(account.get('status') or '').lower() != 'inactive':
                         raise RuntimeError('User status not inactive')
                     remaining = db.auth_sessions.count_documents({
-                        'user_id': user_id, 'is_revoked': {'$ne': True},
+                        'tenant_id': tenant, 'user_id': user_id, 'is_revoked': {'$ne': True},
                     })
                     if remaining:
                         raise RuntimeError('Unrevoked login sessions remain')

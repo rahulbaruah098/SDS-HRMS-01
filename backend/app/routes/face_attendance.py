@@ -120,11 +120,12 @@ def require_manager(db):
 
 
 def target(db, eid):
+    from app.services.active_employee_scope import active_employee_fields
     require_manager(db)
     row = None
     if ObjectId.is_valid(eid):
         row = db.employees.find_one(
-            {**active_employee_base_query(g.tenant_id), "_id": ObjectId(eid)}
+            {"tenant_id": g.tenant_id, **active_employee_fields(), "_id": ObjectId(eid)}
         )
     return service.scope(row)
 
@@ -505,10 +506,11 @@ def review_enrollment(eid):
 @access_required
 def employees():
     db = get_db()
+    from app.services.active_employee_scope import active_employee_fields
     require_manager(db)
     if request.args.get("tenant_id", g.tenant_id) != g.tenant_id:
         raise FaceError("Search is restricted to your organisation.", "FACE_SCOPE", 403)
-    query = {**active_employee_base_query(g.tenant_id), "is_active": {"$ne": False}}
+    query = {"tenant_id": g.tenant_id, **active_employee_fields(), "is_active": {"$ne": False}}
     search, after = request.args.get("q", "").strip(), request.args.get("after", "")
     if len(search) > 100 or (after and not ObjectId.is_valid(after)):
         raise FaceError("Invalid search or page.", "FACE_SEARCH", 400)
@@ -580,13 +582,14 @@ def employees():
 def verified_employees():
     """Tenant-scoped approved badge lookup for HR/Admin employee directory; no biometrics."""
     db = get_db()
+    from app.services.active_employee_scope import active_employee_fields
     require_manager(db)
     raw = request.args.get("ids", "")
     ids = [value.strip() for value in raw.split(",") if value.strip()]
     if not 1 <= len(ids) <= 100 or not all(ObjectId.is_valid(i) for i in ids):
         raise FaceError("Choose up to 100 valid employee IDs.", "FACE_SEARCH", 400)
     members = list(db.employees.find({
-        **active_employee_base_query(g.tenant_id),
+        "tenant_id": g.tenant_id, **active_employee_fields(),
         "_id": {"$in": [ObjectId(i) for i in ids]},
     }, {"_id": 1}))
     valid = [str(e["_id"]) for e in members]

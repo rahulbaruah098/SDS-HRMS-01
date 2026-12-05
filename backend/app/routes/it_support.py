@@ -335,10 +335,10 @@ def can_work_on_ticket(ticket, employee=None):
 
 
 def it_department_query(tenant_id, include_heads=True):
+    from app.services.active_employee_scope import active_employee_fields
     active_filter = {
         "tenant_id": tenant_id,
-        "is_deleted": {"$ne": True},
-        "is_active": {"$ne": False},
+        **active_employee_fields(),
     }
 
     department_conditions = [
@@ -357,10 +357,10 @@ def it_department_query(tenant_id, include_heads=True):
 
 
 def get_it_heads(db, tenant_id):
+    from app.services.active_employee_scope import active_employee_fields
     return list(db.employees.find({
         "tenant_id": tenant_id,
-        "is_deleted": {"$ne": True},
-        "is_active": {"$ne": False},
+        **active_employee_fields(),
         "$or": [
             {"is_it_support_head": {"$in": [True, "true", "True", "1", 1]}},
             {

@@ -3482,27 +3482,10 @@ def attendance_reminder_now_local():
 
 
 def attendance_reminder_active_employee_query(tenant_id=""):
-    q = {
-        "is_deleted": {"$ne": True},
-        "status": {
-            "$nin": [
-                "Inactive",
-                "inactive",
-                "Resigned",
-                "resigned",
-                "Left",
-                "left",
-                "Terminated",
-                "terminated",
-                "Alumni",
-                "alumni",
-            ]
-        },
-    }
-
-    if tenant_id:
-        q["tenant_id"] = tenant_id
-
+    from app.services.active_employee_scope import active_employee_fields
+    q = active_employee_fields()
+    # Global scheduled run is intentional; only records with real tenant IDs qualify.
+    q["tenant_id"] = tenant_id if tenant_id else {"$type": "string", "$nin": ["", " "]}
     return q
 
 
@@ -3542,6 +3525,8 @@ def attendance_reminder_user_for_employee(db, employee):
     employee = employee or {}
     tenant_id = normalize_text(employee.get("tenant_id"))
 
+    if not tenant_id:
+        return None
     user_id = normalize_text(employee.get("user_id"))
     user_obj_id = safe_object_id(user_id)
 
@@ -3585,6 +3570,8 @@ def attendance_reminder_user_for_employee(db, employee):
 
 def attendance_reminder_today_log(db, employee, today):
     tenant_id = normalize_text(employee.get("tenant_id"))
+    if not tenant_id:
+        return None
     employee_values = attendance_reminder_employee_identifier_values(employee)
 
     q = {
@@ -3749,7 +3736,12 @@ def run_attendance_reminder_job(kind, tenant_id="", dry_run=False):
     }
 
     for employee in employees:
-        employee_tenant_id = normalize_text(employee.get("tenant_id")) or tenant_id or "sds"
+        employee_tenant_id = employee.get("tenant_id")
+        if (not isinstance(employee_tenant_id, str) or not employee_tenant_id.strip()
+                or employee_tenant_id != employee_tenant_id.strip()
+                or (tenant_id and employee_tenant_id != tenant_id)):
+            skipped["no_user"] += 1
+            continue
         attendance_schedule = attendance_schedule_for_tenant(
             db,
             employee_tenant_id,

@@ -37,7 +37,9 @@ def local_today(timezone=DEFAULT_TZ, now=None):
 
 def status_for_day(notice, day):
     day = parse_day(day)
-    if notice.get('notice_status') in ('cancelled', 'waived'):
+    if notice.get('notice_status') in (
+        'cancelled', 'waived', 'completed'
+    ):
         return notice.get('notice_status')
     if day < parse_day(notice['notice_start_date']):
         return 'scheduled'
@@ -72,13 +74,154 @@ def terminal_update(now):
     """Employment fields used by the existing Alumni UI and auth protection."""
     return {
         'is_alumni': True,
+        'is_active': False,
+        'active': False,
         'status': 'Resigned',
         'employment_status': 'Resigned',
+        'employee_status': 'Resigned',
         'skip_login': True,
         'notice_status': 'completed',
         'notice_completed_at': now,
         'updated_at': now,
     }
+
+
+def notice_separation_confirmed(employee, today=None):
+    """Recognize completed or valid overdue notice periods.
+
+    Unlike login protection, malformed dates do not establish
+    a completed resignation. They require HR review.
+    This function does not write to the database.
+    """
+
+    if not isinstance(employee, dict):
+        return False
+
+    status = str(
+        employee.get("notice_status") or ""
+    ).strip().lower()
+
+    if status == "completed":
+        return True
+
+    if status not in (
+        "scheduled",
+        "serving",
+        "due_for_alumni",
+    ):
+        return False
+
+    try:
+
+        deadline = parse_day(
+            employee.get("last_working_day")
+        )
+
+    except (ValueError, TypeError):
+
+        return False
+
+    return (today or local_today()) > deadline
+
+
+def preserve_separated_employee(existing, incoming, today=None):
+    """Protect separation state during ordinary Employee Master edits.
+
+    Does not write to MongoDB, change reporting relationships,
+    or modify historical financial and attendance records.
+
+    Explicit, separately authorized rejoining workflows must
+    not use this ordinary profile-update protection to reactivate.
+    """
+
+    payload = dict(incoming or {})
+
+    if not isinstance(existing, dict):
+        return payload
+
+    completed_notice = notice_separation_confirmed(
+        existing, today
+    )
+
+    terminal_statuses = {
+        "resign",
+        "resigned",
+        "left",
+        "terminated",
+        "retired",
+        "alumni",
+        "ex-employee",
+        "ex_employee",
+    }
+
+    existing_alumni = (
+        existing.get("is_alumni") is True
+        or any(
+            str(existing.get(field) or "").strip().lower()
+                in terminal_statuses
+            for field in (
+                "status",
+                "employment_status",
+                "employee_status",
+            )
+        )
+    )
+
+    if not completed_notice and not existing_alumni:
+        return payload
+
+    # Never allow an ordinary form submission to restore
+    # current operational or login eligibility.
+    payload["is_alumni"] = True
+    payload["is_active"] = False
+    payload["active"] = False
+    payload["skip_login"] = True
+
+    # Preserve the original reason for separation.
+    # Do not convert termination or retirement into resignation.
+    for field in (
+        "status",
+        "employment_status",
+        "employee_status",
+    ):
+
+        value = existing.get(field)
+
+        if str(value or "").strip().lower() in terminal_statuses:
+            payload[field] = value
+
+        elif completed_notice:
+            payload[field] = "Resigned"
+
+        elif field in payload:
+            payload.pop(field, None)
+
+    # Separation lifecycle fields must not be reset by
+    # stale Employee Master forms.
+    protected_fields = (
+        "notice_status",
+        "notice_start_date",
+        "resignation_date",
+        "last_working_day",
+        "last_working_date",
+        "notice_completed_at",
+        "notice_updated_at",
+        "notice_updated_by",
+        "notice_policy",
+    )
+
+    for field in protected_fields:
+
+        if field in existing:
+            payload[field] = existing[field]
+
+        else:
+            payload.pop(field, None)
+
+    # Leave persistent finalization to the audited worker.
+    # An overdue notice must not fabricate a completion event.
+
+    return payload
 
 
 def notice_exit_due(employee, today=None):
@@ -91,6 +234,11 @@ def notice_exit_due(employee, today=None):
         return False
 
     status = str(employee.get("notice_status") or "").strip().lower()
+
+    # Completed separation is a terminal employment state,
+    # even if another legacy status field is inconsistent.
+    if status == "completed":
+        return True
 
     if status not in ("scheduled", "serving", "due_for_alumni"):
         return False

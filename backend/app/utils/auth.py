@@ -310,11 +310,16 @@ def current_user_required(fn):
         if not user_obj_id:
             return jsonify({"message": "Invalid token user"}), 401
 
+        token_tenant = payload.get("tenant_id")
+        if not isinstance(token_tenant, str) or not token_tenant.strip():
+            return jsonify({"message": "Token company assignment missing; sign in again."}), 401
         db = get_db()
 
         user = db.users.find_one({
             "_id": user_obj_id,
+            "tenant_id": token_tenant,
             "is_active": True,
+            "is_deleted": {"$ne": True},
         })
 
         if not user:

@@ -389,10 +389,12 @@ def employee_login_is_alumni(employee):
 
     # Overdue notice employees must not retain access while the
     # scheduled Alumni reconciliation has not yet executed.
-    if current_app.config.get("NOTICE_PERIOD_ENABLED", False):
-        from app.services.notice_period_service import notice_exit_due
-        if notice_exit_due(employee):
-            return True
+    # The feature switch may control scheduling features,
+    # but it must not permit a separated employee to log in.
+    from app.services.notice_period_service import notice_exit_due
+
+    if notice_exit_due(employee):
+        return True
 
     blocked_statuses = {
         "resigned",
@@ -421,9 +423,9 @@ def find_employee_for_user(db, user):
     if not user:
         return None
 
-    tenant_id = normalize_text(
-        user.get("tenant_id") or default_tenant_id()
-    )
+    tenant_id = user.get("tenant_id")
+    if not isinstance(tenant_id, str) or not tenant_id.strip():
+        return None
     user_id = normalize_text(user.get("_id") or user.get("id"))
 
     if not tenant_id or not user_id:
@@ -1016,8 +1018,13 @@ def refresh_access_token():
         )
         return jsonify({"message": "Invalid refresh session"}), 401
 
+    session_tenant = session.get("tenant_id")
+    if not isinstance(session_tenant, str) or not session_tenant.strip():
+        return jsonify({"message": "Session company assignment missing; sign in again."}), 401
+
     user = db.users.find_one({
         "_id": user_obj_id,
+        "tenant_id": session_tenant,
         "is_active": True,
         "is_deleted": {"$ne": True},
     })
@@ -1048,6 +1055,7 @@ def refresh_access_token():
         db.auth_sessions.update_many(
             {
                 "user_id": str(user["_id"]),
+                "tenant_id": session_tenant,
                 "is_revoked": {"$ne": True},
             },
             {
@@ -1099,6 +1107,7 @@ def refresh_access_token():
     updated_session = db.auth_sessions.find_one_and_update(
         {
             "_id": session["_id"],
+            "tenant_id": session_tenant,
             "refresh_token_hash": current_hash,
             "is_revoked": {"$ne": True},
         },

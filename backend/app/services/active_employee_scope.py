@@ -21,6 +21,7 @@ def active_employee_fields():
         "status": {"$not": ALUMNI_STATUS_REGEX},
         "employment_status": {"$not": ALUMNI_STATUS_REGEX},
         "employee_status": {"$not": ALUMNI_STATUS_REGEX},
+        "notice_status": {"$ne": "completed"},
         "$and": [
             {"$or": [
                 {"last_working_date": {"$in": [None, ""]}},

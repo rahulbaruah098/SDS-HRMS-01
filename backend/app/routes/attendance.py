@@ -3558,6 +3558,20 @@ def report():
     # ------------------------------------------------------------------
     employee_q = active_employee_base_query(tenant_id)
 
+    # Current attendance must use the same employment
+    # lifecycle rules as other operational modules.
+    # Do not change historical attendance queries.
+    if selected_date >= today_local().isoformat():
+
+        from app.services.active_employee_scope import (
+            active_employee_fields,
+        )
+
+        employee_q = {
+            **active_employee_fields(),
+            "tenant_id": tenant_id,
+        }
+
     scoped_employee_ids = None
 
     if isinstance(base_scope_q.get("employee_id"), dict):
@@ -3686,6 +3700,24 @@ def report():
         )
 
         for employee in employees:
+
+            from app.services.notice_period_service import parse_day, notice_separation_confirmed
+            if notice_separation_confirmed(employee):
+                try:
+                    if parse_day(selected_date) > parse_day(employee.get("last_working_day")):
+                        continue
+                except (ValueError, TypeError):
+                    continue
+
+            if selected_date >= today_local().isoformat():
+
+                from app.services.active_employee_scope import (
+                    employee_is_active,
+                )
+
+                if not employee_is_active(employee):
+                    continue
+
             current_employee_id = str(employee.get("_id"))
 
             if current_employee_id in attended_employee_ids:
